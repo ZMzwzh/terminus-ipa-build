@@ -1,0 +1,137 @@
+name: Build Terminus IPA (iPhone15,3 24B156)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch/tag to build (must contain the iPhone15,3 / 24B156 profile)"
+        required: true
+        default: "a16-24b156-profile"
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Verify target profile and static audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f device_profiles/iphone15,3-24b156.json || {
+            echo "::error::device_profiles/iphone15,3-24b156.json not found on ref '${{ inputs.ref }}'"
+            exit 1
+          }
+          grep -q 'iphone15,3-24B156' sources/krw/target_profile.m || {
+            echo "::error::target_profile.m has no iphone15,3-24B156 row"
+            exit 1
+          }
+          python3 tests/audit_static.py
+
+      - name: Select newest Xcode with iOS 27 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BEST_APP=""
+          BEST_SCORE=0
+          BEST_SDK=""
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app/Contents/Developer" ] || continue
+            for sdk in "$app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs"/iPhoneOS*.sdk; do
+              [ -d "$sdk" ] || continue
+              v="$(basename "$sdk" .sdk)"
+              v="${v#iPhoneOS}"
+              major="${v%%.*}"
+              minor="${v#*.}"
+              minor="${minor%%.*}"
+              case "$major" in ''|*[!0-9]*) continue ;; esac
+              minor="${minor:-0}"
+              [ "$major" -ge 27 ] || continue
+              score=$((major * 1000 + minor))
+              if [ "$score" -gt "$BEST_SCORE" ]; then
+                BEST_SCORE=$score
+                BEST_APP="$app"
+                BEST_SDK="$(basename "$sdk")"
+              fi
+            done
+          done
+          if [ -z "$BEST_APP" ]; then
+            echo "::error::No Xcode with an iPhoneOS 27 SDK on this runner."
+            for app in /Applications/Xcode*.app; do
+              [ -d "$app/Contents/Developer" ] || continue
+              echo "  $app: $(ls "$app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs" 2>/dev/null | tr '\n' ' ')"
+            done
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$BEST_APP/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Selected: $BEST_APP ($BEST_SDK)"
+          "$BEST_APP/Contents/Developer/usr/bin/xcodebuild" -version
+
+      - name: Build Terminus.app (Release, arm64e, unsigned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if ! xcodebuild -project Terminus.xcodeproj \
+              -target Terminus -configuration Release -sdk iphoneos \
+              ARCHS=arm64e ONLY_ACTIVE_ARCH=NO \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+              CONFIGURATION_BUILD_DIR="$PWD/out/stage" SYMROOT="$PWD/out/sym" OBJROOT="$PWD/out/obj" \
+              build > out/build.log 2>&1; then
+            tail -80 out/build.log
+            echo "::error::xcodebuild failed (full log in the artifact)"
+            exit 1
+          fi
+          tail -5 out/build.log
+          test -d out/stage/Terminus.app || { echo "::error::Terminus.app not produced"; exit 1; }
+          ls -la out/stage
+
+      - name: Package unsigned and ad-hoc IPAs
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$PWD/out/stage/Terminus.app"
+          plutil -lint "$APP/Info.plist"
+          pack() {
+            local appdir="$1" outipa="$2" tmp="$PWD/out/_ipa_tmp"
+            rm -rf "$tmp"
+            mkdir -p "$tmp/Payload"
+            cp -R "$appdir" "$tmp/Payload/Terminus.app"
+            rm -f "$outipa"
+            ( cd "$tmp" && zip -qry "$outipa" Payload )
+            rm -rf "$tmp"
+          }
+          pack "$APP" "$PWD/out/Terminus-unsigned.ipa"
+          rm -rf out/adhoc
+          mkdir -p out/adhoc
+          cp -R "$APP" out/adhoc/Terminus.app
+          codesign --force --sign - out/adhoc/Terminus.app
+          pack "$PWD/out/adhoc/Terminus.app" "$PWD/out/Terminus-adhoc.ipa"
+          if command -v ldid >/dev/null 2>&1; then
+            rm -rf out/ldid
+            mkdir -p out/ldid
+            cp -R "$APP" out/ldid/Terminus.app
+            ldid -S out/ldid/Terminus.app/Terminus
+            pack "$PWD/out/ldid/Terminus.app" "$PWD/out/Terminus-ldid.ipa"
+          else
+            echo "ldid not installed (optional); skipping Terminus-ldid.ipa"
+          fi
+          ( cd out && shasum -a 256 Terminus-*.ipa > SHA256SUMS.txt && cat SHA256SUMS.txt )
+          ls -lh out/*.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Terminus-iPhone15-3-24B156-IPA
+          path: |
+            out/Terminus-*.ipa
+            out/SHA256SUMS.txt
+            out/build.log
+          if-no-files-found: error
