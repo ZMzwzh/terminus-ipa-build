@@ -22,6 +22,22 @@
 #import <string.h>
 #import <unistd.h>
 
+// The iOS 27 SDK expands the HOST_VM_INFO64 reply to 0x1a0 bytes (104 words)
+// for the 24B156 kernel. Older SDK headers still describe the 0xf8-byte
+// (62-word) layout, which would make the static asserts below fail and would
+// overflow a stack buffer when host_statistics64 writes the full reply.
+// Terminus only uses this type as an opaque host_statistics64 output buffer
+// (memset + copyout; no fields are read), so match the kernel-written size and
+// alignment locally when building against a pre-iOS-27 SDK.
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 270000
+typedef struct __attribute__((aligned(8))) {
+    uint64_t opaque[52];
+} TerminusVMStatistics64;
+#define vm_statistics64_data_t TerminusVMStatistics64
+#undef HOST_VM_INFO64_COUNT
+#define HOST_VM_INFO64_COUNT ((mach_msg_type_number_t)0x68)
+#endif
+
 static NSString *const KRWErrorDomain = @"com.0xjohnny.krw";
 
 static const uint64_t kScratchChildAOffset = 0x800ULL;
