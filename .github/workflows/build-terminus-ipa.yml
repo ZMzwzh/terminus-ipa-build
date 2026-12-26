@@ -35,7 +35,7 @@ jobs:
           }
           python3 tests/audit_static.py
 
-      - name: Select newest Xcode with iOS 27 SDK
+      - name: Select Xcode (iOS 27 SDK preferred, iOS 26 SDK fallback)
         shell: bash
         run: |
           set -euo pipefail
@@ -53,7 +53,7 @@ jobs:
               minor="${minor%%.*}"
               case "$major" in ''|*[!0-9]*) continue ;; esac
               minor="${minor:-0}"
-              [ "$major" -ge 27 ] || continue
+              [ "$major" -ge 26 ] || continue
               score=$((major * 1000 + minor))
               if [ "$score" -gt "$BEST_SCORE" ]; then
                 BEST_SCORE=$score
@@ -63,7 +63,7 @@ jobs:
             done
           done
           if [ -z "$BEST_APP" ]; then
-            echo "::error::No Xcode with an iPhoneOS 27 SDK on this runner."
+            echo "::error::No Xcode with an iPhoneOS 26+ SDK on this runner."
             for app in /Applications/Xcode*.app; do
               [ -d "$app/Contents/Developer" ] || continue
               echo "  $app: $(ls "$app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs" 2>/dev/null | tr '\n' ' ')"
@@ -71,6 +71,11 @@ jobs:
             exit 1
           fi
           echo "DEVELOPER_DIR=$BEST_APP/Contents/Developer" >> "$GITHUB_ENV"
+          if [ "$((BEST_SCORE / 1000))" -ge 27 ]; then
+            echo "DEPLOY_TARGET=27.0" >> "$GITHUB_ENV"
+          else
+            echo "DEPLOY_TARGET=26.0" >> "$GITHUB_ENV"
+          fi
           echo "Selected: $BEST_APP ($BEST_SDK)"
           "$BEST_APP/Contents/Developer/usr/bin/xcodebuild" -version
 
@@ -81,7 +86,7 @@ jobs:
           mkdir -p out
           if ! xcodebuild -project Terminus.xcodeproj \
               -target Terminus -configuration Release -sdk iphoneos \
-              ARCHS=arm64e ONLY_ACTIVE_ARCH=NO \
+              ARCHS=arm64e ONLY_ACTIVE_ARCH=NO IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
               CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
               CONFIGURATION_BUILD_DIR="$PWD/out/stage" SYMROOT="$PWD/out/sym" OBJROOT="$PWD/out/obj" \
               build > out/build.log 2>&1; then
